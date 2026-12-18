@@ -13,7 +13,7 @@
 //! other frame queues for the main loop.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::{Value, json};
@@ -374,9 +374,30 @@ fn handle(
 
 fn main() {
     let parts = parts::Parts::load("context", PARTS);
-    if std::env::args().nth(1).as_deref() == Some("manifest") {
-        println!("{}", manifest(&parts));
-        return;
+    match std::env::args().nth(1).as_deref() {
+        Some("manifest") => {
+            println!("{}", manifest(&parts));
+            return;
+        }
+        Some("sidecar") => {}
+        None if !std::io::stdin().is_terminal() => {}
+        arg => {
+            let mut usage = String::from(
+                "gray-context runs inside a Gray session and has no command line of its own.\nIn the TUI it adds these commands:\n",
+            );
+            let m = manifest(&parts);
+            for (cmd, desc) in m["command_descriptions"].as_object().into_iter().flatten() {
+                usage.push_str(&format!("  {cmd:<12} {}\n", desc.as_str().unwrap_or("")));
+            }
+            match arg {
+                Some("--help" | "-h" | "help") | None => print!("{usage}"),
+                Some(other) => {
+                    eprint!("unknown argument '{other}'\n{usage}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
     }
     let stdout = Arc::new(Mutex::new(std::io::stdout()));
     let pending: compact::Pending = Arc::new(Mutex::new(HashMap::new()));
