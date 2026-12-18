@@ -13,7 +13,7 @@
 //! other frame queues for the main loop.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ const PARTS: &[parts::Part] = &[
     parts::Part {
         name: "cacheopt",
         default: true,
-        description: "prompt-cache hit rate and prefix-break warnings",
+        description: "prompt-cache hit rate per turn (/cachestats)",
     },
     parts::Part {
         name: "header",
@@ -166,22 +166,16 @@ fn manifest(parts: &parts::Parts) -> Value {
         completion.push("reset");
     }
     let mut hooks: Vec<&str> = Vec::new();
-    if [
-        "header",
-        "context-pin",
-        "include",
-        "dirty-guard",
-        "cacheopt",
-    ]
-    .iter()
-    .any(|p| parts.on(p))
+    if ["header", "context-pin", "include", "dirty-guard"]
+        .iter()
+        .any(|p| parts.on(p))
     {
         hooks.push("prompt/context");
     }
     if parts.on("truncate") {
         hooks.push("tool/after");
     }
-    if parts.on("compact") || parts.on("cacheopt") || parts.on("resources") {
+    if parts.on("compact") || parts.on("resources") {
         hooks.push("context/build");
     }
     if parts.on("rules") {
@@ -242,7 +236,7 @@ fn result_of(reply: Option<Value>) -> Value {
 
 /// `prompt/context` fan-out: every contributing module returns `{text}`;
 /// join the non-empty ones.
-fn prompt_context(req: &Value, watch: &cacheopt::Watch, parts: &parts::Parts) -> Value {
+fn prompt_context(req: &Value, parts: &parts::Parts) -> Value {
     let mut texts: Vec<String> = Vec::new();
     let mut steps: Vec<Handler> = Vec::new();
     if parts.on("header") {
@@ -270,15 +264,6 @@ fn prompt_context(req: &Value, watch: &cacheopt::Watch, parts: &parts::Parts) ->
             }
         }
     }
-    if parts.on("cacheopt") {
-        let (reply, _) = cacheopt::handle_cacheopt(watch, req);
-        if let Some(t) = result_of(reply).get("text").and_then(Value::as_str) {
-            let t = t.trim_end();
-            if !t.is_empty() {
-                texts.push(t.to_string());
-            }
-        }
-    }
     if texts.is_empty() {
         json!({})
     } else {
@@ -286,12 +271,7 @@ fn prompt_context(req: &Value, watch: &cacheopt::Watch, parts: &parts::Parts) ->
     }
 }
 
-fn context_build(
-    req: &Value,
-    watch: &cacheopt::Watch,
-    link: Option<&compact::HostLink>,
-    parts: &parts::Parts,
-) -> Value {
+fn context_build(req: &Value, link: Option<&compact::HostLink>, parts: &parts::Parts) -> Value {
     let mut messages: Option<Value> = None;
     let mut chain = req.clone();
     if parts.on("compact") {
@@ -308,9 +288,6 @@ fn context_build(
             messages = Some(m);
         }
     }
-    if parts.on("cacheopt") {
-        let _ = cacheopt::handle_cacheopt(watch, &chain);
-    }
     match messages {
         Some(m) => json!({ "messages": m }),
         None => json!({}),
@@ -320,7 +297,6 @@ fn context_build(
 fn handle(
     req: &Value,
     gh: &mut ghissues::GhIssues,
-    watch: &cacheopt::Watch,
     link: Option<&compact::HostLink>,
     parts: &parts::Parts,
 ) -> (Option<Value>, bool) {
@@ -330,26 +306,20 @@ fn handle(
     let Some(id) = id else {
         // Notifications: event/notify turn_end feeds cacheopt's stats.
         if method == "event/notify" && parts.on("cacheopt") {
-            let _ = cacheopt::handle_cacheopt(watch, req);
+            let _ = cacheopt::handle_cacheopt(req);
         }
         return (None, method == "plugin/shutdown");
     };
     let result = match method {
         "plugin/manifest" => manifest(parts),
         "prompt/context" => {
-            if ![
-                "header",
-                "context-pin",
-                "include",
-                "dirty-guard",
-                "cacheopt",
-            ]
-            .iter()
-            .any(|p| parts.on(p))
+            if !["header", "context-pin", "include", "dirty-guard"]
+                .iter()
+                .any(|p| parts.on(p))
             {
                 return (Some(json!({ "id": id, "result": {} })), false);
             }
-            prompt_context(req, watch, parts)
+            prompt_context(req, parts)
         }
         "tool/after" => {
             if !parts.on("truncate") {
@@ -359,10 +329,10 @@ fn handle(
             return (reply, false);
         }
         "context/build" => {
-            if !parts.on("compact") && !parts.on("cacheopt") && !parts.on("resources") {
+            if !parts.on("compact") && !parts.on("resources") {
                 return (Some(json!({ "id": id, "result": {} })), false);
             }
-            context_build(req, watch, link, parts)
+            context_build(req, link, parts)
         }
         "agent/before_start" => {
             if !parts.on("rules") {
@@ -385,7 +355,7 @@ fn handle(
                     result_of(compact::handle_compact(req, link).0)
                 }
                 "/cachestats" if parts.on("cacheopt") => {
-                    result_of(cacheopt::handle_cacheopt(watch, req).0)
+                    result_of(cacheopt::handle_cacheopt(req).0)
                 }
                 _ => match command_owner(name, parts) {
                     Some(owner) => result_of(owner(req).0),
@@ -404,14 +374,34 @@ fn handle(
 
 fn main() {
     let parts = parts::Parts::load("context", PARTS);
-    if std::env::args().nth(1).as_deref() == Some("manifest") {
-        println!("{}", manifest(&parts));
-        return;
+    match std::env::args().nth(1).as_deref() {
+        Some("manifest") => {
+            println!("{}", manifest(&parts));
+            return;
+        }
+        Some("sidecar") => {}
+        None if !std::io::stdin().is_terminal() => {}
+        arg => {
+            let mut usage = String::from(
+                "gray-context runs inside a Gray session and has no command line of its own.\nIn the TUI it adds these commands:\n",
+            );
+            let m = manifest(&parts);
+            for (cmd, desc) in m["command_descriptions"].as_object().into_iter().flatten() {
+                usage.push_str(&format!("  {cmd:<12} {}\n", desc.as_str().unwrap_or("")));
+            }
+            match arg {
+                Some("--help" | "-h" | "help") | None => print!("{usage}"),
+                Some(other) => {
+                    eprint!("unknown argument '{other}'\n{usage}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
     }
     let stdout = Arc::new(Mutex::new(std::io::stdout()));
     let pending: compact::Pending = Arc::new(Mutex::new(HashMap::new()));
     let counter = Arc::new(Mutex::new(0u64));
-    let watch = cacheopt::Watch::default();
     let mut gh = ghissues::GhIssues::new();
 
     // Reader thread: `host/run` replies (string id, no method) route to
@@ -444,7 +434,7 @@ fn main() {
             pending: pending.clone(),
             counter: counter.clone(),
         };
-        let (reply, exit) = handle(&req, &mut gh, &watch, Some(&link), &parts);
+        let (reply, exit) = handle(&req, &mut gh, Some(&link), &parts);
         if let Some(reply) = reply {
             let mut o = stdout.lock().expect("stdout");
             let _ = writeln!(o, "{reply}");
