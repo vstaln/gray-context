@@ -31,7 +31,7 @@ keep working after you uninstall the standalone versions.
 |---|---|---|---|
 | truncate | `gray-truncate` | `tool/after` | `/truncate` |
 | compact | `gray-compact` | `context/build` | `/compact` |
-| cacheopt | `gray-cacheopt` | `prompt/context`, `context/build` | `/cachestats` |
+| cacheopt | `gray-cacheopt` | `event/notify` | `/cachestats` |
 | header | `gray-header` | `prompt/context` | `/header` |
 | context-pin | `gray-context-pin` | `prompt/context` | `/pin` `/unpin` `/pins` |
 | resources | `gray-resources` | `context/build` | `/resources` |
@@ -40,10 +40,9 @@ keep working after you uninstall the standalone versions.
 | dirty-guard | `gray-dirty-guard` | `prompt/context` | `/dirty` |
 | gh-issues | `gray-gh-issues` | `input/submit` | `/ghissues` |
 
-`prompt/context` fans out to header + pin + include + dirty + cacheopt and
-joins their `{text}` results. `context/build` chains compact → resources →
-cacheopt, so the summary and the pinned files land in the list that cacheopt
-then fingerprints.
+`prompt/context` fans out to header + pin + include + dirty and joins their
+`{text}` results. `context/build` chains compact → resources, and is only
+claimed when one of them is on.
 
 There is no overview command: the gray core owns `/context`.
 

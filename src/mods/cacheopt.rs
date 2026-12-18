@@ -1,19 +1,9 @@
-//! gray-cacheopt — prompt-cache watcher (port of pi-cache-optimizer).
-//!
-//! Watches `context/build` for the assembled outbound message list and
-//! fingerprints the stable head of the prompt. When the shared prefix
-//! shrinks between requests — a mid-history insertion, edit, or reorder —
-//! the provider's prompt cache is invalidated, so the plugin raises a
-//! warning through `prompt/context` on the next turn. `turn_end` usage is
-//! accumulated into `~/.gray/cacheopt/state.json` for `/cachestats`.
+//! gray-cacheopt — prompt-cache stats. `turn_end` usage is accumulated into
+//! `~/.gray/cacheopt/state.json` for `/cachestats`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 pub const PLUGIN_NAME: &str = "cacheopt";
 pub const PROTOCOL: &str = "2.0"; // claims the mutating context/build hook
@@ -90,83 +80,6 @@ pub fn record_turn(s: &mut Stats, u: &Value) {
     }
 }
 
-/// FNV-1a over a message's role + text parts — stable in-process; only ever
-/// compared against fingerprints computed by this same sidecar instance.
-fn msg_hash(m: &Value) -> u64 {
-    let mut h = DefaultHasher::new();
-    m.get("role")
-        .and_then(|r| r.as_str())
-        .unwrap_or("")
-        .hash(&mut h);
-    if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
-        for p in parts {
-            if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                t.hash(&mut h);
-            } else if let Some(t) = p.get("type").and_then(|t| t.as_str()) {
-                t.hash(&mut h);
-            }
-        }
-    } else if let Some(t) = m.get("content").and_then(|c| c.as_str()) {
-        t.hash(&mut h);
-    }
-    h.finish()
-}
-
-pub fn fingerprint(messages: &Value) -> Vec<u64> {
-    messages
-        .as_array()
-        .map(|ms| ms.iter().map(msg_hash).collect())
-        .unwrap_or_default()
-}
-
-fn shared_prefix(a: &[u64], b: &[u64]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
-/// In-memory per-session prefix tracking. Lost on sidecar restart: the next
-/// context/build re-baselines silently (no false warning after a respawn).
-#[derive(Default)]
-pub struct Watch {
-    last: Mutex<HashMap<String, Vec<u64>>>,
-    pending: Mutex<HashMap<String, String>>,
-}
-
-impl Watch {
-    /// Observe one assembled outbound message list. Records a warning when
-    /// the shared head shrank vs. the previous request — i.e. the change
-    /// was not a pure append, so the cached prefix is invalidated.
-    pub fn observe(&self, session: &str, messages: &Value) {
-        let cur = fingerprint(messages);
-        if cur.is_empty() {
-            return;
-        }
-        let mut last = self.last.lock().expect("watch");
-        if let Some(prev) = last.get(session) {
-            let shared = shared_prefix(prev, &cur);
-            let shorter = prev.len().min(cur.len());
-            if shared < shorter && !prev.is_empty() {
-                let w = format!(
-                    "cacheopt: prompt prefix changed — only {shared}/{} leading \
-                     messages match the previous request (mid-history edit or \
-                     reorder). The provider prompt cache is invalidated; keep \
-                     system/context/history ordering stable to keep hit-rates up.",
-                    prev.len().max(cur.len())
-                );
-                self.pending
-                    .lock()
-                    .expect("pending")
-                    .insert(session.to_string(), w);
-            }
-        }
-        last.insert(session.to_string(), cur);
-    }
-
-    /// Drain the pending warning for a session (prompt/context consumes it).
-    pub fn take_warning(&self, session: &str) -> Option<String> {
-        self.pending.lock().expect("pending").remove(session)
-    }
-}
-
 pub fn manifest_cacheopt() -> Value {
     json!({
         "name": PLUGIN_NAME,
@@ -176,7 +89,7 @@ pub fn manifest_cacheopt() -> Value {
         "tools": [],
         "commands": ["/cachestats"],
         "completion": ["reset"],
-        "hooks": ["prompt/context", "context/build"],
+        "hooks": [],
     })
 }
 
@@ -217,10 +130,6 @@ pub fn format_stats(s: &Stats) -> String {
 use crate::cacheopt as g;
 use std::io::{BufRead, Write};
 
-fn session_id(req: &Value) -> &str {
-    req["params"]["session"]["id"].as_str().unwrap_or("")
-}
-
 fn run_command(req: &Value) -> Result<Value, String> {
     let argv: Vec<&str> = req["params"]["argv"]
         .as_array()
@@ -246,7 +155,7 @@ fn on_notify(req: &Value) {
 
 /// One request → `Some(reply)`; notifications (`event/notify`) are folded
 /// into stats and get `None`. Extracted verbatim from the sidecar loop below.
-pub fn handle_cacheopt(watch: &Watch, req: &Value) -> (Option<Value>, bool) {
+pub fn handle_cacheopt(req: &Value) -> (Option<Value>, bool) {
     if req["method"] == "plugin/shutdown" {
         return (None, true);
     }
@@ -257,13 +166,6 @@ pub fn handle_cacheopt(watch: &Watch, req: &Value) -> (Option<Value>, bool) {
     let id = req["id"].clone();
     let result = match req["method"].as_str().unwrap_or("") {
         "plugin/manifest" => Ok(g::manifest_cacheopt()),
-        "prompt/context" => Ok(json!({
-            "text": watch.take_warning(session_id(req)).unwrap_or_default()
-        })),
-        "context/build" => {
-            watch.observe(session_id(req), &req["params"]["messages"]);
-            Ok(json!({})) // observe-only: keep the outbound list
-        }
         "command/run" => run_command(req),
         _ => Err(format!("unsupported method {}", req["method"])),
     };
@@ -275,7 +177,6 @@ pub fn handle_cacheopt(watch: &Watch, req: &Value) -> (Option<Value>, bool) {
 }
 
 fn sidecar() -> std::io::Result<()> {
-    let watch = g::Watch::default();
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -283,7 +184,7 @@ fn sidecar() -> std::io::Result<()> {
         let Ok(req) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let (reply, exit) = handle_cacheopt(&watch, &req);
+        let (reply, exit) = handle_cacheopt(&req);
         if exit {
             break;
         }
@@ -317,47 +218,6 @@ fn main_cacheopt() {
 mod tests {
     use super::*;
 
-    fn msgs(texts: &[&str]) -> Value {
-        json!(
-            texts
-                .iter()
-                .map(|t| json!({"role": "user", "content": [{"type": "text", "text": t}]}))
-                .collect::<Vec<_>>()
-        )
-    }
-
-    #[test]
-    fn pure_append_is_healthy() {
-        let w = Watch::default();
-        w.observe("s", &msgs(&["a", "b"]));
-        w.observe("s", &msgs(&["a", "b", "c"]));
-        assert!(w.take_warning("s").is_none());
-    }
-
-    #[test]
-    fn mid_history_edit_warns() {
-        let w = Watch::default();
-        w.observe("s", &msgs(&["a", "b", "c"]));
-        w.observe("s", &msgs(&["a", "X", "c"]));
-        assert!(w.take_warning("s").unwrap().contains("prefix changed"));
-        assert!(w.take_warning("s").is_none()); // drained once
-    }
-
-    #[test]
-    fn reorder_warns() {
-        let w = Watch::default();
-        w.observe("s", &msgs(&["a", "b", "c"]));
-        w.observe("s", &msgs(&["b", "a", "c"]));
-        assert!(w.take_warning("s").is_some());
-    }
-
-    #[test]
-    fn first_observe_is_quiet() {
-        let w = Watch::default();
-        w.observe("s", &msgs(&["a"]));
-        assert!(w.take_warning("s").is_none());
-    }
-
     #[test]
     fn stats_accumulate_and_cap() {
         let mut s = Stats::default();
@@ -372,18 +232,5 @@ mod tests {
         assert_eq!(s.cache_read, 2400);
         assert_eq!(s.recent.len(), RECENT_KEEP);
         assert!(format_stats(&s).contains("hit-rate  80.0%"));
-    }
-
-    #[test]
-    fn manifest_claims_context_build() {
-        let m = manifest_cacheopt();
-        assert_eq!(m["protocol"], "2.0");
-        assert!(
-            m["hooks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|h| h == "context/build")
-        );
     }
 }
