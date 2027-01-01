@@ -1,20 +1,15 @@
+//! gray-context — small things worth having in the prompt, and what it costs.
 //!
+//! Each part lives in `mods/` with its own `~/.gray/<name>/` state:
+//! - `prompt/context` → context-pin, include, dirty-guard, joined.
+//! - `input/submit`   → gh-issues (rewrite `#N` mentions with issue titles).
+//! - `event/notify`   → cacheopt (`turn_end` usage → cache stats).
+//! - `command/run`    → routed by `params.name` to the owning part.
 //!
-//! Hook fan-out:
-//! - `tool/after`      → truncate (cap oversized tool results).
-//! - `context/build`   → chain: compact (may replace the oldest 70% with a
-//! - `agent/before_start` → rules (rule-file injection).
-//! - `input/submit`    → ghissues (rewrite `#N` mentions with issue titles).
-//! - `event/notify`    → cacheopt (`turn_end` usage → cache stats).
-//! - `command/run`     → routed by `params.name` to the owning module.
-//!
-//! compact calls back into the host (`host/run`), so the wire loop uses its
-//! reader-thread shape: string-id replies route to pending waiters, every
-//! other frame queues for the main loop.
+//! Summarizing, capping long tool output and reading rule files are Gray's own
+//! now, so the parts that did those are gone.
 
-use std::collections::HashMap;
 use std::io::{BufRead, IsTerminal, Write};
-use std::sync::{Arc, Mutex, mpsc};
 
 use serde_json::{Value, json};
 
@@ -24,68 +19,28 @@ mod parts;
 #[path = "mods/cacheopt.rs"]
 mod cacheopt;
 #[allow(dead_code)]
-#[path = "mods/compact.rs"]
-mod compact;
-#[allow(dead_code)]
 #[path = "mods/dirty.rs"]
 mod dirty;
 #[allow(dead_code)]
 #[path = "mods/ghissues.rs"]
 mod ghissues;
 #[allow(dead_code)]
-#[path = "mods/header.rs"]
-mod header;
-#[allow(dead_code)]
 #[path = "mods/include.rs"]
 mod include;
 #[allow(dead_code)]
 #[path = "mods/pin.rs"]
 mod pin;
-#[allow(dead_code)]
-#[path = "mods/resources.rs"]
-mod resources;
-#[allow(dead_code)]
-#[path = "mods/rules.rs"]
-mod rules;
-#[allow(dead_code)]
-#[path = "mods/truncate.rs"]
-mod truncate;
 
 const PARTS: &[parts::Part] = &[
-    parts::Part {
-        name: "truncate",
-        default: true,
-        description: "cap oversized tool results before they enter context",
-    },
-    parts::Part {
-        name: "compact",
-        default: true,
-        description: "summarize older context to shrink it",
-    },
     parts::Part {
         name: "cacheopt",
         default: true,
         description: "prompt-cache hit rate per turn (/cachestats)",
     },
     parts::Part {
-        name: "header",
-        default: true,
-        description: "a banner file injected into every turn",
-    },
-    parts::Part {
         name: "context-pin",
         default: true,
         description: "pinned files and notes in every turn",
-    },
-    parts::Part {
-        name: "resources",
-        default: true,
-        description: "always-on files as a synthetic message",
-    },
-    parts::Part {
-        name: "rules",
-        default: true,
-        description: "repo and home rule files at agent start",
     },
     parts::Part {
         name: "include",
@@ -104,166 +59,89 @@ const PARTS: &[parts::Part] = &[
     },
 ];
 
+/// Parts with something to add to the prompt, in the order it is added.
+const IN_PROMPT: [(&str, Handler); 3] = [
+    ("context-pin", pin::handle_pin),
+    ("include", include::handle_include),
+    ("dirty-guard", dirty::handle_dirty),
+];
+
+/// (part, command, what it does)
+const COMMANDS: [(&str, &str, &str); 7] = [
+    (
+        "cacheopt",
+        "/cachestats",
+        "prompt-cache hit rate and prefix churn",
+    ),
+    ("context-pin", "/pin", "pin a file or note into every turn"),
+    ("context-pin", "/unpin", "drop a pin"),
+    ("context-pin", "/pins", "list pins"),
+    ("include", "/include", "expand @path includes in AGENTS.md"),
+    ("dirty-guard", "/dirty", "toggle dirty work-tree warnings"),
+    (
+        "gh-issues",
+        "/ghissues",
+        "toggle GitHub issue lookup for #refs",
+    ),
+];
+
+type Handler = fn(&Value) -> (Option<Value>, bool);
+
 fn manifest(parts: &parts::Parts) -> Value {
     let mut commands: Vec<&str> = Vec::new();
     let mut descriptions = serde_json::Map::new();
-    if parts.on("truncate") {
-        commands.push("/truncate");
-        descriptions.insert("/truncate".into(), json!("cap oversized tool results"));
-    }
-    if parts.on("compact") {
-        commands.push("/compact");
-        descriptions.insert(
-            "/compact".into(),
-            json!("summarize older context to shrink it"),
-        );
-    }
-    if parts.on("cacheopt") {
-        commands.push("/cachestats");
-        descriptions.insert(
-            "/cachestats".into(),
-            json!("prompt-cache hit rate and prefix churn"),
-        );
-    }
-    if parts.on("header") {
-        commands.push("/header");
-        descriptions.insert("/header".into(), json!("show the injected header file"));
-    }
-    if parts.on("context-pin") {
-        commands.extend(["/pin", "/unpin", "/pins"]);
-        descriptions.insert("/pin".into(), json!("pin a file or note into every turn"));
-        descriptions.insert("/unpin".into(), json!("drop a pin"));
-        descriptions.insert("/pins".into(), json!("list pins"));
-    }
-    if parts.on("resources") {
-        commands.push("/resources");
-        descriptions.insert("/resources".into(), json!("pin files as always-on context"));
-    }
-    if parts.on("rules") {
-        commands.push("/rules");
-        descriptions.insert("/rules".into(), json!("show which rule files get injected"));
-    }
-    if parts.on("include") {
-        commands.push("/include");
-        descriptions.insert(
-            "/include".into(),
-            json!("expand @path includes in AGENTS.md"),
-        );
-    }
-    if parts.on("dirty-guard") {
-        commands.push("/dirty");
-        descriptions.insert("/dirty".into(), json!("toggle dirty work-tree warnings"));
-    }
-    if parts.on("gh-issues") {
-        commands.push("/ghissues");
-        descriptions.insert(
-            "/ghissues".into(),
-            json!("toggle GitHub issue lookup for #refs"),
-        );
-    }
-    let mut completion: Vec<&str> = Vec::new();
-    if parts.on("cacheopt") {
-        completion.push("reset");
+    for (_, command, what) in COMMANDS.iter().filter(|(part, ..)| parts.on(part)) {
+        commands.push(command);
+        descriptions.insert((*command).into(), json!(what));
     }
     let mut hooks: Vec<&str> = Vec::new();
-    if ["header", "context-pin", "include", "dirty-guard"]
-        .iter()
-        .any(|p| parts.on(p))
-    {
+    if IN_PROMPT.iter().any(|(part, _)| parts.on(part)) {
         hooks.push("prompt/context");
-    }
-    if parts.on("truncate") {
-        hooks.push("tool/after");
-    }
-    if parts.on("compact") || parts.on("resources") {
-        hooks.push("context/build");
-    }
-    if parts.on("rules") {
-        hooks.push("agent/before_start");
     }
     if parts.on("gh-issues") {
         hooks.push("input/submit");
     }
-    let mut capabilities: Vec<&str> = Vec::new();
-    if parts.on("compact") {
-        capabilities.push("host.turn");
-    }
+    let completion: &[&str] = if parts.on("cacheopt") {
+        &["reset"]
+    } else {
+        &[]
+    };
     json!({
         "name": "context",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": "2.0",
         "sidecar_args": ["sidecar"],
         "tools": [],
-        "description": "context budget, compaction, cache stats and context injection",
+        "description": "pins, includes, issue titles and cache stats",
         "commands": commands,
         "command_descriptions": descriptions,
         "completion": completion,
         "hooks": hooks,
-        "capabilities": capabilities,
+        "capabilities": [],
         "parts": parts.manifest(PARTS),
     })
 }
 
-type Handler = fn(&Value) -> (Option<Value>, bool);
-
-/// Commands each module owns, routed by `command/run`'s `params.name`.
-fn command_owner(name: &str, parts: &parts::Parts) -> Option<Handler> {
-    match name {
-        "/truncate" if parts.on("truncate") => Some(truncate::handle_truncate),
-        "/header" if parts.on("header") => Some(header::handle_header),
-        "/pin" | "/unpin" | "/pins" if parts.on("context-pin") => Some(pin::handle_pin),
-        "/resources" if parts.on("resources") => Some(resources::handle_resources),
-        "/rules" if parts.on("rules") => Some(rules::handle_rules),
-        "/include" if parts.on("include") => Some(include::handle_include),
-        "/dirty" if parts.on("dirty-guard") => Some(dirty::handle_dirty),
-        "/ghissues" if parts.on("gh-issues") => Some(ghissues_shim),
-        _ => None,
-    }
-}
-
-/// ghissues' handler carries plugin state; `command/run` doesn't need it.
-fn ghissues_shim(req: &Value) -> (Option<Value>, bool) {
-    let mut p = ghissues::GhIssues::new();
-    ghissues::handle_ghissues(&mut p, req)
-}
-
-/// Unwrap a module reply to its `result` (or `{}`), for re-wrapping.
+/// Unwrap a part's reply to its `result` (or `{}`), for re-wrapping.
 fn result_of(reply: Option<Value>) -> Value {
     reply
         .and_then(|r| r.get("result").cloned())
         .unwrap_or_else(|| json!({}))
 }
 
-/// `prompt/context` fan-out: every contributing module returns `{text}`;
-/// join the non-empty ones.
+/// Every part that is on may return `{text}`; join what they said.
 fn prompt_context(req: &Value, parts: &parts::Parts) -> Value {
-    let mut texts: Vec<String> = Vec::new();
-    let mut steps: Vec<Handler> = Vec::new();
-    if parts.on("header") {
-        steps.push(header::handle_header);
-    }
-    if parts.on("context-pin") {
-        steps.push(pin::handle_pin);
-    }
-    if parts.on("include") {
-        steps.push(include::handle_include);
-    }
-    if parts.on("dirty-guard") {
-        steps.push(dirty::handle_dirty);
-    }
-    for h in steps {
-        if let (Some(reply), _) = h(req)
-            && let Some(t) = reply
-                .get("result")
-                .and_then(|r| r.get("text"))
-                .and_then(Value::as_str)
-        {
-            let t = t.trim_end();
-            if !t.is_empty() {
-                texts.push(t.to_string());
-            }
-        }
-    }
+    let texts: Vec<String> = IN_PROMPT
+        .iter()
+        .filter(|(part, _)| parts.on(part))
+        .filter_map(|(_, handler)| {
+            let text = result_of(handler(req).0)["text"]
+                .as_str()?
+                .trim_end()
+                .to_string();
+            (!text.is_empty()).then_some(text)
+        })
+        .collect();
     if texts.is_empty() {
         json!({})
     } else {
@@ -271,40 +149,27 @@ fn prompt_context(req: &Value, parts: &parts::Parts) -> Value {
     }
 }
 
-fn context_build(req: &Value, link: Option<&compact::HostLink>, parts: &parts::Parts) -> Value {
-    let mut messages: Option<Value> = None;
-    let mut chain = req.clone();
-    if parts.on("compact") {
-        let (reply, _) = compact::handle_compact(&chain, link);
-        if let Some(m) = result_of(reply).get("messages").cloned() {
-            chain["params"]["messages"] = m.clone();
-            messages = Some(m);
-        }
-    }
-    if parts.on("resources") {
-        let (reply, _) = resources::handle_resources(&chain);
-        if let Some(m) = result_of(reply).get("messages").cloned() {
-            chain["params"]["messages"] = m.clone();
-            messages = Some(m);
-        }
-    }
-    match messages {
-        Some(m) => json!({ "messages": m }),
-        None => json!({}),
-    }
+fn command(req: &Value, gh: &mut ghissues::GhIssues, parts: &parts::Parts) -> Value {
+    let name = req["params"]["name"].as_str().unwrap_or("");
+    let owner = COMMANDS
+        .iter()
+        .find(|(part, command, _)| *command == name && parts.on(part))
+        .map(|(part, ..)| *part);
+    let (reply, _) = match owner {
+        Some("cacheopt") => cacheopt::handle_cacheopt(req),
+        Some("context-pin") => pin::handle_pin(req),
+        Some("include") => include::handle_include(req),
+        Some("dirty-guard") => dirty::handle_dirty(req),
+        Some("gh-issues") => ghissues::handle_ghissues(gh, req),
+        _ => return json!({ "text": format!("unknown command {name}") }),
+    };
+    result_of(reply)
 }
 
-fn handle(
-    req: &Value,
-    gh: &mut ghissues::GhIssues,
-    link: Option<&compact::HostLink>,
-    parts: &parts::Parts,
-) -> (Option<Value>, bool) {
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or(Value::Null);
-    let Some(id) = id else {
-        // Notifications: event/notify turn_end feeds cacheopt's stats.
+fn handle(req: &Value, gh: &mut ghissues::GhIssues, parts: &parts::Parts) -> (Option<Value>, bool) {
+    let method = req["method"].as_str().unwrap_or("");
+    let Some(id) = req.get("id").cloned() else {
+        // event/notify turn_end feeds cacheopt's stats.
         if method == "event/notify" && parts.on("cacheopt") {
             let _ = cacheopt::handle_cacheopt(req);
         }
@@ -312,57 +177,10 @@ fn handle(
     };
     let result = match method {
         "plugin/manifest" => manifest(parts),
-        "prompt/context" => {
-            if !["header", "context-pin", "include", "dirty-guard"]
-                .iter()
-                .any(|p| parts.on(p))
-            {
-                return (Some(json!({ "id": id, "result": {} })), false);
-            }
-            prompt_context(req, parts)
-        }
-        "tool/after" => {
-            if !parts.on("truncate") {
-                return (Some(json!({ "id": id, "result": {} })), false);
-            }
-            let (reply, _) = truncate::handle_truncate(req);
-            return (reply, false);
-        }
-        "context/build" => {
-            if !parts.on("compact") && !parts.on("resources") {
-                return (Some(json!({ "id": id, "result": {} })), false);
-            }
-            context_build(req, link, parts)
-        }
-        "agent/before_start" => {
-            if !parts.on("rules") {
-                return (Some(json!({ "id": id, "result": {} })), false);
-            }
-            let (reply, _) = rules::handle_rules(req);
-            return (reply, false);
-        }
-        "input/submit" => {
-            if !parts.on("gh-issues") {
-                return (Some(json!({ "id": id, "result": {} })), false);
-            }
-            let (reply, _) = ghissues::handle_ghissues(gh, req);
-            return (reply, false);
-        }
-        "command/run" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            match name {
-                "/compact" if parts.on("compact") => {
-                    result_of(compact::handle_compact(req, link).0)
-                }
-                "/cachestats" if parts.on("cacheopt") => {
-                    result_of(cacheopt::handle_cacheopt(req).0)
-                }
-                _ => match command_owner(name, parts) {
-                    Some(owner) => result_of(owner(req).0),
-                    None => json!({ "text": format!("unknown command {name}") }),
-                },
-            }
-        }
+        "prompt/context" => prompt_context(req, parts),
+        "input/submit" if parts.on("gh-issues") => result_of(ghissues::handle_ghissues(gh, req).0),
+        "input/submit" => json!({}),
+        "command/run" => command(req, gh, parts),
         "plugin/shutdown" => return (Some(json!({ "id": id, "result": {} })), true),
         _ => {
             let error = json!({ "code": -32601, "message": "method not found" });
@@ -399,46 +217,16 @@ fn main() {
             return;
         }
     }
-    let stdout = Arc::new(Mutex::new(std::io::stdout()));
-    let pending: compact::Pending = Arc::new(Mutex::new(HashMap::new()));
-    let counter = Arc::new(Mutex::new(0u64));
     let mut gh = ghissues::GhIssues::new();
-
-    // Reader thread: `host/run` replies (string id, no method) route to
-    // pending waiters; everything else queues for the main loop.
-    let (work_tx, work_rx) = mpsc::channel::<Value>();
-    let reader_pending = pending.clone();
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if let Some(id) = v.get("id").and_then(|i| i.as_str())
-                && v.get("method").is_none()
-                && let Some(tx) = reader_pending.lock().expect("pending").remove(id)
-            {
-                let _ = tx.send(v);
-                continue;
-            }
-            if work_tx.send(v).is_err() {
-                break;
-            }
-        }
-    });
-
-    for req in work_rx {
-        let link = compact::HostLink {
-            out: stdout.clone(),
-            pending: pending.clone(),
-            counter: counter.clone(),
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            continue;
         };
-        let (reply, exit) = handle(&req, &mut gh, Some(&link), &parts);
+        let (reply, exit) = handle(&req, &mut gh, &parts);
         if let Some(reply) = reply {
-            let mut o = stdout.lock().expect("stdout");
-            let _ = writeln!(o, "{reply}");
-            let _ = o.flush();
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{reply}").and_then(|()| out.flush());
         }
         if exit {
             break;
@@ -449,4 +237,65 @@ fn main() {
 #[cfg(test)]
 mod test_env {
     pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [&str; 5] = [
+        "cacheopt",
+        "context-pin",
+        "include",
+        "dirty-guard",
+        "gh-issues",
+    ];
+
+    fn call(on: &[&'static str], method: &str, params: Value) -> Value {
+        handle(
+            &json!({ "id": 1, "method": method, "params": params }),
+            &mut ghissues::GhIssues::new(),
+            &parts::Parts::with(on),
+        )
+        .0
+        .unwrap()["result"]
+            .clone()
+    }
+
+    #[test]
+    fn it_no_longer_claims_what_gray_does_itself() {
+        let m = call(&ALL, "plugin/manifest", Value::Null);
+        assert_eq!(m["hooks"], json!(["prompt/context", "input/submit"]));
+        assert_eq!(m["capabilities"], json!([]));
+        let commands = m["commands"].as_array().unwrap();
+        for gone in ["/compact", "/truncate", "/rules", "/header", "/resources"] {
+            assert!(!commands.contains(&json!(gone)), "{gone}");
+        }
+        let parts: Vec<&str> = m["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(parts, ALL);
+    }
+
+    #[test]
+    fn every_command_answers_and_goes_away_with_its_part() {
+        let _lock = test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (part, command, _) in COMMANDS {
+            let params =
+                json!({ "name": command, "argv": [], "session": {"id": "t", "cwd": "."} });
+            let on = call(&[part], "command/run", params.clone());
+            assert!(
+                !on["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("unknown command"),
+                "{command}"
+            );
+            let off = call(&[], "command/run", params);
+            assert!(off["text"].as_str().unwrap().contains("unknown command"));
+        }
+    }
 }
