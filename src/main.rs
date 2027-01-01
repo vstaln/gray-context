@@ -101,6 +101,10 @@ fn manifest(parts: &parts::Parts) -> Value {
     if parts.on("gh-issues") {
         hooks.push("input/submit");
     }
+    // Gray sends an event only to a plugin that lists it here.
+    if parts.on("cacheopt") {
+        hooks.push("turn_end");
+    }
     let completion: &[&str] = if parts.on("cacheopt") {
         &["reset"]
     } else {
@@ -265,7 +269,10 @@ mod tests {
     #[test]
     fn it_no_longer_claims_what_gray_does_itself() {
         let m = call(&ALL, "plugin/manifest", Value::Null);
-        assert_eq!(m["hooks"], json!(["prompt/context", "input/submit"]));
+        assert_eq!(
+            m["hooks"],
+            json!(["prompt/context", "input/submit", "turn_end"])
+        );
         assert_eq!(m["capabilities"], json!([]));
         let commands = m["commands"].as_array().unwrap();
         for gone in ["/compact", "/truncate", "/rules", "/header", "/resources"] {
