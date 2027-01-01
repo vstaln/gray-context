@@ -1,8 +1,8 @@
 [package]
 name = "gray-context"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
-description = "Merged context plugin for the gray agent harness: truncate, compact, cacheopt, header, context-pin, resources, rules, include, dirty-guard, gh-issues in one sidecar."
+description = "Context plugin for Gray: pinned files and notes, @path includes, issue titles, work-tree notes and cache stats."
 license = "MIT"
 
 [[bin]]

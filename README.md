@@ -20,31 +20,30 @@
 gray plugin install context
 ```
 
-`gray-context` merges ten micro-plugins that manage what goes into the prompt
-and how much of it there is into a single sidecar process. Each module keeps
-its own `~/.gray/<orig>/` state files and slash commands — existing setups
-keep working after you uninstall the standalone versions.
+Small things worth having in the prompt, and what the prompt costs. Each part
+keeps its own `~/.gray/<part>/` state and can be turned off on its own, for
+example `gray plugin disable context/gh-issues`.
 
-## Replaces
+| Part | What it does | Commands |
+|---|---|---|
+| `context-pin` | Puts a file or a note in every turn of a chat | `/pin` `/unpin` `/pins` |
+| `include` | Expands `@path` lines in `AGENTS.md` | `/include` |
+| `dirty-guard` | Says at the start of a turn when the work tree has changes | `/dirty` |
+| `gh-issues` | Adds the title when you write `#12` | `/ghissues` |
+| `cacheopt` | Prompt-cache hit rate | `/cachestats` |
 
-| Module | Former plugin | Hook | Commands |
-|---|---|---|---|
-| truncate | `gray-truncate` | `tool/after` | `/truncate` |
-| compact | `gray-compact` | `context/build` | `/compact` |
-| cacheopt | `gray-cacheopt` | `event/notify` | `/cachestats` |
-| header | `gray-header` | `prompt/context` | `/header` |
-| context-pin | `gray-context-pin` | `prompt/context` | `/pin` `/unpin` `/pins` |
-| resources | `gray-resources` | `context/build` | `/resources` |
-| rules | `gray-rules` | `agent/before_start` | `/rules` |
-| include | `gray-include` | `prompt/context` | `/include` |
-| dirty-guard | `gray-dirty-guard` | `prompt/context` | `/dirty` |
-| gh-issues | `gray-gh-issues` | `input/submit` | `/ghissues` |
+## Moving from the older parts
 
-`prompt/context` fans out to header + pin + include + dirty and joins their
-`{text}` results. `context/build` chains compact → resources, and is only
-claimed when one of them is on.
+Version 0.3 dropped five parts, because Gray does their work itself now or has
+a better place for it. Their files in `~/.gray/` are left alone.
 
-There is no overview command: the gray core owns `/context`.
+| Part | Use this instead |
+|---|---|
+| `compact` | Gray summarizes long chats itself. `/compact` is Gray's own command. |
+| `truncate` | Gray saves long output to a file and shows the start and end. |
+| `rules` | Gray reads `AGENTS.md` and `CLAUDE.md` itself. |
+| `header` | Move the text of `~/.gray/header.txt` into `~/.gray/AGENTS.md`. |
+| `resources` | `/pin <file>` for one chat, or an `@path` line in `AGENTS.md` for all of them. |
 
 ## Build from source
 
