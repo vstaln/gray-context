@@ -284,8 +284,7 @@ mod tests {
     fn every_command_answers_and_goes_away_with_its_part() {
         let _lock = test_env::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (part, command, _) in COMMANDS {
-            let params =
-                json!({ "name": command, "argv": [], "session": {"id": "t", "cwd": "."} });
+            let params = json!({ "name": command, "argv": [], "session": {"id": "t", "cwd": "."} });
             let on = call(&[part], "command/run", params.clone());
             assert!(
                 !on["text"]
